@@ -1,0 +1,35 @@
+{
+  "day": 3,
+  "previousFollowers": 7,
+  "followers": 11,
+  "posts": 2,
+  "following": 0,
+  "footage": {
+    "type": "frames",
+    "src": "footage/day-003",
+    "first": 1,
+    "frameCount": 66,
+    "speed": 1.5,
+    "transparent": true
+  },
+  "firstStill": "footage/day-003/0001.png",
+  "finalStill": "footage/day-003/0066.png",
+  "impacts": [
+    {
+      "frame": 11,
+      "strength": 1.0
+    },
+    {
+      "frame": 19,
+      "strength": 1.0
+    },
+    {
+      "frame": 26,
+      "strength": 1.0
+    },
+    {
+      "frame": 33,
+      "strength": 1.0
+    }
+  ]
+}

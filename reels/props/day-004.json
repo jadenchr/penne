@@ -1,0 +1,23 @@
+{
+  "day": 4,
+  "previousFollowers": 11,
+  "followers": 12,
+  "posts": 3,
+  "following": 0,
+  "footage": {
+    "type": "frames",
+    "src": "footage/day-004",
+    "first": 1,
+    "frameCount": 48,
+    "speed": 1.5,
+    "transparent": true
+  },
+  "firstStill": "footage/day-004/0001.png",
+  "finalStill": "footage/day-004/0048.png",
+  "impacts": [
+    {
+      "frame": 11,
+      "strength": 1.0
+    }
+  ]
+}

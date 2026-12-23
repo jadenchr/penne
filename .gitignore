@@ -1,0 +1,17 @@
+# Installed again when needed
+node_modules/
+.wrangler/
+__pycache__/
+/blender/
+
+# Private or only useful on this Mac
+.DS_Store
+.env*
+.dev.vars
+.site-url
+
+# Rendered frames and videos: large, and made from the files here
+/reels/public/footage/
+/brand/3d/*-render/
+*.mp4
+*.webm

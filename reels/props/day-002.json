@@ -1,0 +1,43 @@
+{
+  "day": 2,
+  "previousFollowers": 1,
+  "followers": 7,
+  "posts": 1,
+  "following": 0,
+  "footage": {
+    "type": "frames",
+    "src": "footage/day-002",
+    "first": 1,
+    "frameCount": 114,
+    "speed": 1.5,
+    "transparent": true
+  },
+  "firstStill": "footage/day-002/0001.png",
+  "finalStill": "footage/day-002/0114.png",
+  "impacts": [
+    {
+      "frame": 11,
+      "strength": 1.0
+    },
+    {
+      "frame": 19,
+      "strength": 1.0
+    },
+    {
+      "frame": 26,
+      "strength": 1.0
+    },
+    {
+      "frame": 33,
+      "strength": 1.0
+    },
+    {
+      "frame": 40,
+      "strength": 1.0
+    },
+    {
+      "frame": 47,
+      "strength": 1.0
+    }
+  ]
+}
