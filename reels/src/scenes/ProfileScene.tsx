@@ -49,7 +49,11 @@ export const ProfileScene: React.FC<DailyPenneProps> = (p) => {
   );
   const landed = COUNT_FRAMES.find((f) => countAt(f, p) === p.followers) ?? COUNT_START;
   const increase = p.followers - p.previousFollowers;
-  const increaseText = `${increase >= 0 ? '+' : '−'}${formatCount(Math.abs(increase))} penne`;
+  // On a day with nobody new the count stays put, so say that instead of "+0".
+  const increaseText =
+    increase === 0
+      ? `Still ${formatCount(p.followers)} penne`
+      : `${increase >= 0 ? '+' : '−'}${formatCount(Math.abs(increase))} penne`;
 
   return (
     <AbsoluteFill style={{background: COLORS.white}}>
@@ -78,7 +82,7 @@ export const ProfileScene: React.FC<DailyPenneProps> = (p) => {
       <Caption
         text={frame < SWAP_CAPTION ? `Day ${p.day}` : increaseText}
         from={frame < SWAP_CAPTION ? 0 : SWAP_CAPTION}
-        size={150}
+        size={increase === 0 && frame >= SWAP_CAPTION ? 125 : 150}
         top={1250}
         color={COLORS.ink}
         shadow={false}
@@ -89,7 +93,7 @@ export const ProfileScene: React.FC<DailyPenneProps> = (p) => {
       {ticks.map((f) => (
         <Sfx key={f} name="Count click" src={mouseClick} at={f} volume={0.45} on={p.sfx} />
       ))}
-      <Sfx name="Count ding" src={ding} at={landed} volume={0.45} on={p.sfx} />
+      <Sfx name="Count ding" src={ding} at={landed} volume={0.45} on={p.sfx && increase !== 0} />
       <Sfx name="Increase pop" src={SFX.pop} at={SWAP_CAPTION} volume={0.7} on={p.sfx} />
     </AbsoluteFill>
   );

@@ -588,7 +588,10 @@ def save_poses(path, poses):
 
 def scene_drop(out_dir, samples, scale, blend, existing, new, seed, poses_in, poses_out, sim_frames=240,
                scene_only=False):
-    """`existing` penne already rest on the plate; `new` ones fall in, one after another."""
+    """`existing` penne already rest on the plate; `new` ones fall in, one after another.
+
+    With new=0 nothing falls: it makes a single still frame of the plate as it was left.
+    """
     rng = random.Random(seed)
     width, height = round(1080 * scale), round(1920 * scale)
     scene = setup_render(width, height, samples)
@@ -621,7 +624,11 @@ def scene_drop(out_dir, samples, scale, blend, existing, new, seed, poses_in, po
         return math.hypot(x, y) < 0.72 and 0.06 < z < 0.6
 
     known = load_poses(poses_in)[:existing]
-    for attempt in range(40):
+    if new == 0:
+        if len(known) < existing:
+            raise SystemExit(f"Need the resting poses of all {existing} penne; found {len(known)}.")
+        tracks, settled, sim_frames = [[pose] for pose in known], 1, 1
+    for attempt in range(40 if new else 0):
         rng = random.Random(seed * 1000 + attempt)
         rest = list(known)
         if len(rest) < existing:            # penne we have no resting pose for: drop them gently first
@@ -648,7 +655,8 @@ def scene_drop(out_dir, samples, scale, blend, existing, new, seed, poses_in, po
             break
         log(f"attempt {attempt + 1}: {sum(not on_plate(t[-1]) for t in tracks)} left the plate, trying again")
     else:
-        raise SystemExit("Could not get every penne to stay on the plate; try another --seed.")
+        if new:
+            raise SystemExit("Could not get every penne to stay on the plate; try another --seed.")
 
     final_poses = [track[-1] for track in tracks]
     if poses_out:

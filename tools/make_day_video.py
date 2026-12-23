@@ -9,6 +9,7 @@ Examples:
   python3 tools/make_day_video.py --day 2 --from 1 --to 7 --footage ~/Movies/day2.mov
   python3 tools/make_day_video.py --day 5 --from 12 --to 14 --names "mia,carl"   # names on the new penne
   python3 tools/make_day_video.py --day 3 --from 6 --to 253 --footage brand/3d/day-003-frames --speed 1.5
+  python3 tools/make_day_video.py --day 6 --from 13 --to 13        # nobody new: a short "Still 13 penne" Reel
 
 --footage takes a video clip (filmed or rendered) or a folder of PNG frames from Blender.
 Without it, the new penne are rendered in 3D, landing beside the ones already on the plate
@@ -38,6 +39,7 @@ FPS = 30
 DAY_ONE_COVER = ("DailyPenne", 40)
 LATER_COVER = ("Cover", 29)
 MAX_NAMES = 8
+HOLD_FRAMES = 45  # how long the plate is shown when nothing falls (1 second at 1.5x speed)
 ASK_FROM_DAY = 5  # the first day that invites people to get their name on a penne
 ASK = "Follow + comment your name\nto get it on a penne"
 
@@ -95,6 +97,8 @@ def footage_from_frames(folder: Path, tag: str, speed: float) -> dict:
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
+    if len(frames) == 1:                    # a day with no new penne: hold the still
+        frames = frames * HOLD_FRAMES
     for i, frame in enumerate(frames, start=1):
         shutil.copy(frame, dest / f"{i:04d}.png")
     return {
@@ -129,22 +133,24 @@ def footage_from_video(clip: Path, tag: str, speed: float) -> dict:
     }
 
 
-def name_tags(day: int, previous: int, followers: int, names: list[str]) -> list[dict]:
+def name_tags(day: int, previous: int, followers: int, names: list[str], tracks_file: Path | None) -> list[dict]:
     """Match names to the new penne, in the order they fall, and look up where each one is on screen."""
     if len(names) > followers - previous:
         raise SystemExit(f"{len(names)} names for {followers - previous} new penne.")
     if sum(1 for n in names if n) > MAX_NAMES:
         raise SystemExit(f"At most {MAX_NAMES} names stay readable in one video.")
-    scene = SCENES / f"day-{day:03d}.blend"
-    if not scene.exists():
-        raise SystemExit("Names need the 3D version of this day (run without --footage).")
-    tracks_file = SCENES / f"day-{day:03d}-render" / "tracks.json"
-    subprocess.run([BLENDER, "-b", str(scene), "-P", str(ROOT / "tools" / "blender_tracks.py"), "--",
-                    str(tracks_file)], check=True, stdout=subprocess.DEVNULL)
+    if tracks_file is None:
+        scene = SCENES / f"day-{day:03d}.blend"
+        if not scene.exists():
+            raise SystemExit("Names need the 3D version of this day (run without --footage).")
+        tracks_file = SCENES / f"day-{day:03d}-render" / "tracks.json"
+        subprocess.run([BLENDER, "-b", str(scene), "-P", str(ROOT / "tools" / "blender_tracks.py"), "--",
+                        str(tracks_file)], check=True, stdout=subprocess.DEVNULL)
     tracks = json.loads(tracks_file.read_text())
     owners = {previous + i: name for i, name in enumerate(names, start=1) if name}
 
     # Remember whose penne is whose, so a name can be found again on a later day.
+    POSTS.mkdir(exist_ok=True)
     ledger_file = POSTS / "names.json"
     ledger = json.loads(ledger_file.read_text()) if ledger_file.exists() else {}
     ledger.update({str(number): name for number, name in owners.items()})
@@ -168,6 +174,8 @@ def main() -> None:
     parser.add_argument("--names", default="",
                         help='names for the new penne, in the order they fall: "mia,carl" '
                              '(leave one blank to skip it: "mia,,carl")')
+    parser.add_argument("--tracks", type=Path, default=None,
+                        help="with --names and --footage: where each penne is on screen (from blender_tracks.py)")
     parser.add_argument("--ask", default=None,
                         help=f"line under the sign-off (from day {ASK_FROM_DAY}: how to get a name on a penne)")
     parser.add_argument("--no-sfx", action="store_true", help="render without sound effects")
@@ -194,9 +202,10 @@ def main() -> None:
             raise SystemExit(f"Footage not found: {source}")
     elif args.day != 1:
         new = args.followers - args.previous
-        if new < 1:
-            raise SystemExit("No new followers to drop. Film it or pass --footage.")
-        print(f"Rendering {new} new penne in 3D (this can take a while; safe to stop and rerun)...")
+        if new < 0:
+            raise SystemExit("Fewer followers than before: penne can't be taken off the plate.")
+        print(f"Rendering {new} new penne in 3D (this can take a while; safe to stop and rerun)..." if new
+              else "No new followers: rendering the plate as it was left.")
         frames = drop(args.day, args.previous, new, args.day, preview=False)
         props.update(footage_from_frames(frames, tag, args.speed or 1.5))
 
@@ -207,7 +216,7 @@ def main() -> None:
                             for i, s in enumerate(seconds)]
     if args.names:
         props["nameTags"] = name_tags(args.day, args.previous, args.followers,
-                                      [n.strip() for n in args.names.split(",")])
+                                      [n.strip() for n in args.names.split(",")], args.tracks)
     props["askText"] = args.ask if args.ask is not None else (ASK if args.day >= ASK_FROM_DAY else "")
     if args.no_sfx:
         props["sfx"] = False

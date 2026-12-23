@@ -1,0 +1,88 @@
+# The backup for days the Mac misses. Every evening it asks the private hosting when the last Reel went up:
+#   posted in the last 25 hours -> stops after a few seconds
+#   missed                      -> makes the day's Reel on GitHub's machines and posts it
+# Does nothing at all until autopost/setup.sh connects it (that sets PENNE_BACKUP to "on"), and never posts
+# while the autopilot is in test mode. GitHub often starts timers hours late, which is fine here.
+name: Backup
+
+on:
+  schedule:
+    - cron: "37 15 * * *"      # 9:07 PM in India; the Mac's own run starts at 5:30 PM
+  workflow_dispatch:
+    inputs:
+      rehearsal:
+        description: Practice only. Makes a one-frame test Reel the same way, and posts nothing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: backup                # never two at once
+
+jobs:
+  check:
+    if: vars.PENNE_BACKUP == 'on' || inputs.rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      needed: ${{ steps.plan.outputs.needed || steps.practice.outputs.needed }}
+      day: ${{ steps.plan.outputs.day || steps.practice.outputs.day }}
+      from: ${{ steps.plan.outputs.from || steps.practice.outputs.from }}
+      to: ${{ steps.plan.outputs.to || steps.practice.outputs.to }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Practice plan (Day 4 with nobody new)
+        if: inputs.rehearsal
+        id: practice
+        run: |
+          mkdir plan && cp brand/3d/day-003-poses.json plan/
+          echo '{"day": 4, "before": 11, "total": 11, "names": [], "posts": 3}' > plan/plan.json
+          printf 'needed=true\nday=4\nfrom=11\nto=11\n' >> "$GITHUB_OUTPUT"
+      - name: Did the Mac miss a day?
+        if: ${{ !inputs.rehearsal }}
+        id: plan
+        env:
+          PENNE_SITE: ${{ secrets.PENNE_SITE }}
+          PENNE_ADMIN_TOKEN: ${{ secrets.PENNE_ADMIN_TOKEN }}
+        run: python3 autopost/daily.py plan --out plan
+      - if: steps.plan.outputs.needed == 'true' || inputs.rehearsal
+        uses: actions/upload-artifact@v7
+        with:
+          name: plan
+          path: plan
+          retention-days: 1
+
+  render:
+    needs: check
+    if: needs.check.outputs.needed == 'true'
+    uses: ./.github/workflows/render-reel.yml
+    with:
+      day: ${{ needs.check.outputs.day }}
+      from: ${{ needs.check.outputs.from }}
+      to: ${{ needs.check.outputs.to }}
+      plan: true
+
+  post:
+    needs: [check, render]
+    if: ${{ !inputs.rehearsal }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: plan
+          path: plan
+      - uses: actions/download-artifact@v8
+        with:
+          name: reel
+          path: .
+      - run: python3 -m pip install -q --break-system-packages pillow
+      - name: Post it
+        env:
+          PENNE_SITE: ${{ secrets.PENNE_SITE }}
+          PENNE_ADMIN_TOKEN: ${{ secrets.PENNE_ADMIN_TOKEN }}
+        run: python3 autopost/daily.py finish --plan plan/plan.json --poses scene/poses.json

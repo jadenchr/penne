@@ -15,6 +15,7 @@ Needs Blender in /Applications, Google Chrome and ffmpeg.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -133,9 +134,12 @@ def drop(day: int, existing: int, new: int, seed: int, preview: bool) -> Path:
     work.mkdir(parents=True, exist_ok=True)
 
     # Frames on disk are reused when a render resumes, so clear them if the scene itself changed.
-    recipe = {"existing": existing, "new": new, "seed": seed}
+    # The start poses count too: the GitHub backup may have posted a day whose penne landed differently.
+    before = SCENES / f"day-{day - 1:03d}-poses.json"
+    poses = hashlib.sha256(json.dumps(json.loads(before.read_text())).encode()).hexdigest()[:16] if before.exists() else ""
+    recipe = {"existing": existing, "new": new, "seed": seed, "poses": poses}
     recipe_file = work / "recipe.json"
-    if recipe_file.exists() and json.loads(recipe_file.read_text()) != recipe:
+    if recipe_file.exists() and {"poses": poses, **json.loads(recipe_file.read_text())} != recipe:
         shutil.rmtree(work / "frames", ignore_errors=True)
         (work / "reel.json").unlink(missing_ok=True)
     recipe_file.write_text(json.dumps(recipe))
@@ -146,7 +150,7 @@ def drop(day: int, existing: int, new: int, seed: int, preview: bool) -> Path:
 
     poses_out = work / "poses.json" if preview else SCENES / f"{tag}-poses.json"
     extra = ["--existing", existing, "--new", new, "--seed", seed,
-             "--poses-in", SCENES / f"day-{day - 1:03d}-poses.json", "--poses-out", poses_out]
+             "--poses-in", before, "--poses-out", poses_out]
     run_blender("drop", work, 8 if preview else 32, 0.4 if preview else 1.0,
                 None if preview else SCENES / f"{tag}.blend", extra)
 

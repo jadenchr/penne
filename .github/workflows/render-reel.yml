@@ -2,10 +2,19 @@
 #   1. scene:  one machine works out how the new penne fall
 #   2. frames: several machines share the 3D frames
 #   3. reel:   one machine puts the finished video together
-# Only runs when started by hand. The video is kept as a download for 3 days. Posts nothing.
+# Runs when started by hand, or as part of the backup (backup.yml). The video is kept as a download for 3 days.
+# This never posts anything itself.
 name: Render Reel (test)
 
 on:
+  workflow_call:
+    inputs:
+      day: {type: string, required: true}
+      from: {type: string, required: true}
+      to: {type: string, required: true}
+      machines: {type: string, default: "8"}
+      reuse_run: {type: string, default: ""}
+      plan: {type: boolean, default: false}     # true: follow the backup's plan (start plate, names, caption)
   workflow_dispatch:
     inputs:
       day:
@@ -37,9 +46,10 @@ jobs:
   scene:
     if: inputs.reuse_run == ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 60        # a crowded plate can need many tries before every penne stays on
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
+      machines: ${{ steps.plan.outputs.machines }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache@v6
@@ -48,6 +58,13 @@ jobs:
           key: blender-5.2.3-${{ runner.os }}
       - run: .github/scripts/get-blender.sh
       - run: .github/scripts/linux-libraries.sh
+      - if: inputs.plan
+        uses: actions/download-artifact@v8
+        with:
+          name: plan
+          path: plan
+      - if: inputs.plan
+        run: cp plan/day-*-poses.json brand/3d/
       - name: Work out how the penne fall
         run: |
           printf -v before 'day-%03d-poses.json' $((DAY - 1))
@@ -55,12 +72,17 @@ jobs:
           blender/blender -b --factory-startup --python-exit-code 1 -P tools/blender_penne.py -- drop scene \
             --samples 32 --blend "$PWD/scene/scene.blend" --existing "$FROM" --new $((TO - FROM)) --seed "$DAY" \
             --poses-in "brand/3d/$before" --poses-out scene/poses.json --scene-only
+          blender/blender -b --factory-startup --python-exit-code 1 scene/scene.blend -P tools/blender_tracks.py -- scene/tracks.json
           cat scene/reel.json
       - name: Share out the frames
         id: plan
         env:
           MACHINES: ${{ inputs.machines }}
-        run: echo "shards=$(seq "$MACHINES" | jq -cs .)" >> "$GITHUB_OUTPUT"
+        run: |
+          frames=$(jq '.frame_end - .frame_start + 1' scene/reel.json)
+          machines=$((frames < MACHINES ? frames : MACHINES))
+          echo "machines=$machines" >> "$GITHUB_OUTPUT"
+          echo "shards=$(seq "$machines" | jq -cs .)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
           name: scene
@@ -90,7 +112,7 @@ jobs:
           path: scene
       - name: Render this machine's share
         env:
-          SHARD: ${{ matrix.shard }}/${{ inputs.machines }}
+          SHARD: ${{ matrix.shard }}/${{ needs.scene.outputs.machines }}
         run: |
           blender/blender -b --factory-startup --python-exit-code 1 scene/scene.blend -P tools/render_frames.py -- \
             --out frames --shard "$SHARD"
@@ -150,9 +172,18 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-color-emoji >/dev/null
       - run: npm ci --no-audit --no-fund
         working-directory: reels
+      - if: inputs.plan
+        uses: actions/download-artifact@v8
+        with:
+          name: plan
+          path: plan
       - name: Put the Reel together
         run: |
-          python3 tools/make_day_video.py --day "$DAY" --from "$FROM" --to "$TO" --footage frames
+          if [ -f plan/plan.json ]; then
+            python3 autopost/daily.py make --plan plan/plan.json --footage frames --tracks scene/tracks.json
+          else
+            python3 tools/make_day_video.py --day "$DAY" --from "$FROM" --to "$TO" --footage frames
+          fi
           printf -v tag 'day-%03d' "$DAY"
           # Instagram needs a JPEG cover
           python3 -c "import sys; from PIL import Image; Image.open(sys.argv[1]).convert('RGB').save(sys.argv[2], quality=92)" \
