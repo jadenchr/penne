@@ -1,3 +1,4 @@
+import {loadFont as loadInter} from '@remotion/google-fonts/Inter';
 import {loadFont} from '@remotion/google-fonts/Outfit';
 
 // Big bold captions, like the reference reel.
@@ -6,9 +7,14 @@ export const {fontFamily: CAPTION_FONT} = loadFont('normal', {
   subsets: ['latin'],
 });
 
+// Inter is the closest free match to Apple's system font. Only used where Apple's isn't installed (GitHub's machines).
+const {fontFamily: INTER} = loadInter('normal', {
+  weights: ['400', '600', '700'],
+  subsets: ['latin'],
+});
+
 // The profile screen uses the phone's own system font, like a real screenshot.
-export const UI_FONT =
-  '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif';
+export const UI_FONT = `-apple-system, BlinkMacSystemFont, "SF Pro Text", ${INTER}, "Helvetica Neue", Arial, sans-serif`;
 
 export const COLORS = {
   pomodoro: '#BE2A1C',

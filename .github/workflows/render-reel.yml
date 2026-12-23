@@ -20,9 +20,13 @@ on:
       machines:
         description: How many machines share the frames
         default: "8"
+      reuse_run:
+        description: Optional. Run number whose finished frames to reuse, to redo only the last step
+        default: ""
 
 permissions:
   contents: read
+  actions: read          # to fetch another run's frames for reuse_run
 
 env:
   DAY: ${{ inputs.day }}
@@ -31,6 +35,7 @@ env:
 
 jobs:
   scene:
+    if: inputs.reuse_run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -97,19 +102,26 @@ jobs:
 
   reel:
     needs: frames
-    runs-on: macos-15          # has Apple's fonts and emoji, so the profile screen looks right
+    if: ${{ !cancelled() && (needs.frames.result == 'success' || inputs.reuse_run != '') }}
+    runs-on: ubuntu-24.04      # not a Mac: GitHub often has no free Mac machine to give
     timeout-minutes: 40
+    env:
+      FRAMES_RUN: ${{ inputs.reuse_run || github.run_id }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: scene
           path: scene
+          run-id: ${{ env.FRAMES_RUN }}
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@v8
         with:
           pattern: frames-*
           path: frames
           merge-multiple: true
+          run-id: ${{ env.FRAMES_RUN }}
+          github-token: ${{ github.token }}
       - name: Check that no frame is missing
         run: |
           python3 - <<'PY'
@@ -135,13 +147,16 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -q pillow numpy
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-color-emoji >/dev/null
       - run: npm ci --no-audit --no-fund
         working-directory: reels
       - name: Put the Reel together
         run: |
           python3 tools/make_day_video.py --day "$DAY" --from "$FROM" --to "$TO" --footage frames
           printf -v tag 'day-%03d' "$DAY"
-          sips -s format jpeg -s formatOptions 90 "posts/$tag-cover.png" --out "posts/$tag-cover.jpg"   # Instagram needs JPEG
+          # Instagram needs a JPEG cover
+          python3 -c "import sys; from PIL import Image; Image.open(sys.argv[1]).convert('RGB').save(sys.argv[2], quality=92)" \
+            "posts/$tag-cover.png" "posts/$tag-cover.jpg"
           ls -l posts
       - uses: actions/upload-artifact@v7
         with:
