@@ -1,0 +1,152 @@
+# Makes one day's Reel entirely on GitHub's free machines, with no Mac needed:
+#   1. scene:  one machine works out how the new penne fall
+#   2. frames: several machines share the 3D frames
+#   3. reel:   one machine puts the finished video together
+# Only runs when started by hand. The video is kept as a download for 3 days. Posts nothing.
+name: Render Reel (test)
+
+on:
+  workflow_dispatch:
+    inputs:
+      day:
+        description: Day number (needs the day before's poses in brand/3d)
+        required: true
+      from:
+        description: Followers before
+        required: true
+      to:
+        description: Followers now
+        required: true
+      machines:
+        description: How many machines share the frames
+        default: "8"
+
+permissions:
+  contents: read
+
+env:
+  DAY: ${{ inputs.day }}
+  FROM: ${{ inputs.from }}
+  TO: ${{ inputs.to }}
+
+jobs:
+  scene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: blender
+          key: blender-5.2.3-${{ runner.os }}
+      - run: .github/scripts/get-blender.sh
+      - run: .github/scripts/linux-libraries.sh
+      - name: Work out how the penne fall
+        run: |
+          printf -v before 'day-%03d-poses.json' $((DAY - 1))
+          test -f "brand/3d/$before" || { echo "::error::brand/3d/$before is missing"; exit 1; }
+          blender/blender -b --factory-startup --python-exit-code 1 -P tools/blender_penne.py -- drop scene \
+            --samples 32 --blend "$PWD/scene/scene.blend" --existing "$FROM" --new $((TO - FROM)) --seed "$DAY" \
+            --poses-in "brand/3d/$before" --poses-out scene/poses.json --scene-only
+          cat scene/reel.json
+      - name: Share out the frames
+        id: plan
+        env:
+          MACHINES: ${{ inputs.machines }}
+        run: echo "shards=$(seq "$MACHINES" | jq -cs .)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: scene
+          path: scene
+          retention-days: 3
+
+  frames:
+    needs: scene
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.scene.outputs.shards) }}
+    name: frames ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v6
+        with:
+          path: blender
+          key: blender-5.2.3-${{ runner.os }}
+      - run: .github/scripts/get-blender.sh
+      - run: .github/scripts/linux-libraries.sh
+      - uses: actions/download-artifact@v8
+        with:
+          name: scene
+          path: scene
+      - name: Render this machine's share
+        env:
+          SHARD: ${{ matrix.shard }}/${{ inputs.machines }}
+        run: |
+          blender/blender -b --factory-startup --python-exit-code 1 scene/scene.blend -P tools/render_frames.py -- \
+            --out frames --shard "$SHARD"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: frames-${{ matrix.shard }}
+          path: frames
+          retention-days: 3
+
+  reel:
+    needs: frames
+    runs-on: macos-15          # has Apple's fonts and emoji, so the profile screen looks right
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: scene
+          path: scene
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: frames-*
+          path: frames
+          merge-multiple: true
+      - name: Check that no frame is missing
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          info = json.loads(pathlib.Path("scene/reel.json").read_text())
+          missing = [n for n in range(info["frame_start"], info["frame_end"] + 1)
+                     if not pathlib.Path(f"frames/{n:04d}.png").exists()]
+          if missing:
+              raise SystemExit(f"::error::Missing frames: {missing}")
+          times = {}
+          for f in pathlib.Path("frames").glob("timings-*.json"):
+              times.update(json.loads(f.read_text())["seconds"])
+          print(f"{len(times)} frames, {sum(times.values()) / len(times):.0f}s each on average, "
+                f"{sum(times.values()) / 60:.0f} machine-minutes")
+          PY
+          cp scene/frames/impacts.json frames/
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: reels/package-lock.json
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -q pillow numpy
+      - run: npm ci --no-audit --no-fund
+        working-directory: reels
+      - name: Put the Reel together
+        run: |
+          python3 tools/make_day_video.py --day "$DAY" --from "$FROM" --to "$TO" --footage frames
+          printf -v tag 'day-%03d' "$DAY"
+          sips -s format jpeg -s formatOptions 90 "posts/$tag-cover.png" --out "posts/$tag-cover.jpg"   # Instagram needs JPEG
+          ls -l posts
+      - uses: actions/upload-artifact@v7
+        with:
+          name: reel
+          path: |
+            posts/
+            scene/poses.json
+          retention-days: 3

@@ -1,4 +1,5 @@
-# Times a few frames of a finished day on GitHub's free machines. Only runs when started by hand. Posts nothing.
+# Times a few frames of a finished day on GitHub's free Linux machine. Only runs when started by hand. Posts nothing.
+# (GitHub's free Mac machines were tried too: Blender finds their virtual graphics card, but hangs on the first frame.)
 name: Speed test
 
 on:
@@ -16,15 +17,8 @@ permissions:
 
 jobs:
   time:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {name: linux-cpu, os: ubuntu-24.04, device: cpu, blender: blender/blender}
-          - {name: mac-gpu, os: macos-15, device: metal, blender: blender/Blender.app/Contents/MacOS/Blender}
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       SCENE: ${{ inputs.scene }}
       FRAMES: ${{ inputs.frames }}
@@ -32,31 +26,22 @@ jobs:
       - uses: actions/checkout@v7
       - name: Show the machine
         run: |
-          if [ "$(uname)" = Darwin ]; then
-            sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
-            system_profiler SPDisplaysDataType
-          else
-            lscpu | grep -E 'Model name|^CPU\(s\)|Thread'
-            free -h | head -2
-          fi
+          lscpu | grep -E 'Model name|^CPU\(s\)|Thread'
+          free -h | head -2
       - uses: actions/cache@v6
         with:
           path: blender
           key: blender-5.2.3-${{ runner.os }}
       - run: .github/scripts/get-blender.sh
-      - name: Libraries Blender needs on Linux
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libxrender1 libxi6 libxkbcommon0 libsm6 libice6 libxxf86vm1 libxfixes3 libgl1 libegl1
+      - run: .github/scripts/linux-libraries.sh
       - name: Render
         run: |
-          "${{ matrix.blender }}" -b --factory-startup "brand/3d/$SCENE.blend" -P tools/render_frames.py -- \
-            --out out --frames "$FRAMES" --device ${{ matrix.device }}
+          blender/blender -b --factory-startup --python-exit-code 1 "brand/3d/$SCENE.blend" -P tools/render_frames.py -- \
+            --out out --frames "$FRAMES" --device cpu
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: speed-${{ matrix.name }}
+          name: speed-test
           path: out
           retention-days: 3
           if-no-files-found: ignore
