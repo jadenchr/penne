@@ -12,9 +12,10 @@ on:
       day: {type: string, required: true}
       from: {type: string, required: true}
       to: {type: string, required: true}
-      machines: {type: string, default: "8"}
+      machines: {type: string, default: "20"}    # the most GitHub runs at once for free; needed for days with many frames
       reuse_run: {type: string, default: ""}
-      plan: {type: boolean, default: false}     # true: follow the backup's plan (start plate, names, caption)
+      plan: {type: boolean, default: false}     # true: follow the backup's plan (start plate or bowl, names, caption)
+      move: {type: boolean, default: false}     # with a plan, the plan decides
   workflow_dispatch:
     inputs:
       day:
@@ -28,7 +29,11 @@ on:
         required: true
       machines:
         description: How many machines share the frames
-        default: "8"
+        default: "20"
+      move:
+        description: Tip the full plate into the bowl first (only for that one day)
+        type: boolean
+        default: false
       reuse_run:
         description: Optional. Run number whose finished frames to reuse, to redo only the last step
         default: ""
@@ -46,7 +51,7 @@ jobs:
   scene:
     if: inputs.reuse_run == ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 60        # a crowded plate can need many tries before every penne stays on
+    timeout-minutes: 120       # a crowded plate can need many tries, and hundreds of penne take longer to work out
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
       machines: ${{ steps.plan.outputs.machines }}
@@ -66,12 +71,16 @@ jobs:
       - if: inputs.plan
         run: cp plan/day-*-poses.json brand/3d/
       - name: Work out how the penne fall
+        env:
+          MOVE: ${{ inputs.move }}
         run: |
           printf -v before 'day-%03d-poses.json' $((DAY - 1))
           test -f "brand/3d/$before" || { echo "::error::brand/3d/$before is missing"; exit 1; }
+          if [ -f plan/plan.json ]; then MOVE=$(jq -r '.move // false' plan/plan.json); fi
+          extra=(); if [ "$MOVE" = true ]; then extra=(--move); fi
           blender/blender -b --factory-startup --python-exit-code 1 -P tools/blender_penne.py -- drop scene \
             --samples 32 --blend "$PWD/scene/scene.blend" --existing "$FROM" --new $((TO - FROM)) --seed "$DAY" \
-            --poses-in "brand/3d/$before" --poses-out scene/poses.json --scene-only
+            --poses-in "brand/3d/$before" --poses-out scene/poses.json --scene-only "${extra[@]}"
           blender/blender -b --factory-startup --python-exit-code 1 scene/scene.blend -P tools/blender_tracks.py -- scene/tracks.json
           cat scene/reel.json
       - name: Share out the frames
@@ -97,7 +106,7 @@ jobs:
         shard: ${{ fromJSON(needs.scene.outputs.shards) }}
     name: frames ${{ matrix.shard }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache/restore@v6

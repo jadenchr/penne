@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -127,8 +128,12 @@ def assemble_reel(work: Path, out: Path, name: str) -> None:
     print(f"Reel:  {video}\nCover: {cover_path}\nFrames {first}-{last}")
 
 
-def drop(day: int, existing: int, new: int, seed: int, preview: bool) -> Path:
-    """Render the frames of `new` penne landing beside the `existing` ones. Returns the frames folder."""
+def drop(day: int, existing: int, new: int, seed: int, preview: bool, move: bool = False) -> Path:
+    """Render the frames of `new` penne landing beside the `existing` ones. Returns the frames folder.
+
+    move=True tips the full plate into the bowl first. Every later day stays in the bowl by itself, because
+    the saved poses say which container they belong to.
+    """
     tag = f"day-{day:03d}"
     work = Path(tempfile.mkdtemp(prefix="penne-3d-")) if preview else SCENES / f"{tag}-render"
     work.mkdir(parents=True, exist_ok=True)
@@ -137,7 +142,7 @@ def drop(day: int, existing: int, new: int, seed: int, preview: bool) -> Path:
     # The start poses count too: the GitHub backup may have posted a day whose penne landed differently.
     before = SCENES / f"day-{day - 1:03d}-poses.json"
     poses = hashlib.sha256(json.dumps(json.loads(before.read_text())).encode()).hexdigest()[:16] if before.exists() else ""
-    recipe = {"existing": existing, "new": new, "seed": seed, "poses": poses}
+    recipe = {"existing": existing, "new": new, "seed": seed, "poses": poses, **({"move": True} if move else {})}
     recipe_file = work / "recipe.json"
     if recipe_file.exists() and {"poses": poses, **json.loads(recipe_file.read_text())} != recipe:
         shutil.rmtree(work / "frames", ignore_errors=True)
@@ -148,11 +153,17 @@ def drop(day: int, existing: int, new: int, seed: int, preview: bool) -> Path:
         print(f"Frames: {work / 'frames'} (already rendered)")
         return work / "frames"
 
+    scene = SCENES / f"{tag}.blend"
+    if not preview and (work / "reel.json").exists() and scene.exists():
+        finish_frames(work, scene)
+        print(f"Frames: {work / 'frames'}")
+        return work / "frames"
+
     poses_out = work / "poses.json" if preview else SCENES / f"{tag}-poses.json"
     extra = ["--existing", existing, "--new", new, "--seed", seed,
-             "--poses-in", before, "--poses-out", poses_out]
+             "--poses-in", before, "--poses-out", poses_out, *(["--move"] if move else [])]
     run_blender("drop", work, 8 if preview else 32, 0.4 if preview else 1.0,
-                None if preview else SCENES / f"{tag}.blend", extra)
+                None if preview else scene, extra)
 
     if not frames_done(work):
         raise SystemExit("Some frames are missing; run the same command again to finish.")
@@ -160,12 +171,32 @@ def drop(day: int, existing: int, new: int, seed: int, preview: bool) -> Path:
     return work / "frames"
 
 
-def frames_done(work: Path) -> bool:
-    if not (work / "reel.json").exists():
-        return False
+def missing_frames(work: Path) -> list[int]:
     info = json.loads((work / "reel.json").read_text())
-    return all((work / "frames" / f"{n:04d}.png").exists()
-               for n in range(info["frame_start"], info["frame_end"] + 1))
+    return [n for n in range(info["frame_start"], info["frame_end"] + 1)
+            if not (work / "frames" / f"{n:04d}.png").exists()]
+
+
+def frames_done(work: Path) -> bool:
+    return (work / "reel.json").exists() and not missing_frames(work)
+
+
+def finish_frames(work: Path, scene: Path) -> None:
+    """Render what a stopped run left over, from the scene it saved.
+
+    The fall must not be worked out again: Blender's physics comes out a little different every time, so the
+    new frames wouldn't match the ones already there.
+    """
+    left = missing_frames(work)
+    print(f"Carrying on: {len(left)} frames left.")
+    with open(work / "blender.log", "a") as fh:
+        result = subprocess.run([BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", str(scene),
+                                 "-P", str(SCRIPT.with_name("render_frames.py")), "--", "--out", str(work / "frames"),
+                                 "--frames", ",".join(map(str, left)),
+                                 "--device", "metal" if sys.platform == "darwin" else "cpu"],
+                                stdout=fh, stderr=subprocess.STDOUT)
+    if result.returncode or not frames_done(work):
+        raise SystemExit(f"Some frames are missing; run the same command again to finish. (Log: {work / 'blender.log'})")
 
 
 if __name__ == "__main__":
@@ -176,14 +207,15 @@ if __name__ == "__main__":
     parser.add_argument("--reuse", action="store_true",
                         help="reel only: skip Blender and build the video from frames already rendered")
     parser.add_argument("--day", type=int, help="drop: day number")
-    parser.add_argument("--existing", type=int, default=0, help="drop: penne already on the plate")
+    parser.add_argument("--existing", type=int, default=0, help="drop: penne already there")
     parser.add_argument("--new", type=int, default=1, help="drop: penne that fall in")
     parser.add_argument("--seed", type=int, default=None, help="drop: changes where they land (default: the day)")
+    parser.add_argument("--move", action="store_true", help="drop: tip the full plate into the bowl first")
     args = parser.parse_args()
     if args.shot == "drop":
         if not args.day:
             parser.error("drop needs --day")
-        drop(args.day, args.existing, args.new, args.seed or args.day, args.preview)
+        drop(args.day, args.existing, args.new, args.seed or args.day, args.preview, args.move)
         raise SystemExit
     args.out.mkdir(parents=True, exist_ok=True)
     if args.shot == "profile":

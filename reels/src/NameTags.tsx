@@ -4,7 +4,7 @@ import {CAPTION_FONT} from './brand';
 import {HEIGHT, NameTag, WIDTH} from './schema';
 
 const EDGE = 40; // keep tags this far from the sides
-const LOWEST_ROW = 985; // just above the plate, so tags never cover the pile
+const LOWEST_ROW = 985; // just above the back rim of the plate and of the bowl, so tags never cover the pile
 
 type Slot = {x: number; y: number; width: number};
 

@@ -40,6 +40,7 @@ PENNE = {
 SEMOLINA = (0.92, 0.47, 0.04)
 SEMOLINA_DARK = (0.80, 0.39, 0.03)
 POMODORO_GLAZE = (0.56, 0.028, 0.014)
+POMODORO_TABLE = (0.515, 0.023, 0.012)
 
 
 # ---------------------------------------------------------------------------
@@ -139,12 +140,19 @@ def setup_world(color=(0.30, 0.06, 0.04), strength=0.55):
     bg.inputs["Strength"].default_value = strength
 
 
-def add_floor():
+def add_floor(red=False):
+    """Only catches shadows. red=True also makes it brand red where the glaze mirrors it (default: pale grey)."""
     mesh = bpy.data.meshes.new("Floor")
     s = 40.0
     mesh.from_pydata([(-s, -s, 0), (s, -s, 0), (s, s, 0), (-s, s, 0)], [], [(0, 1, 2, 3)])
     floor = link(bpy.data.objects.new("Floor", mesh))
     floor.is_shadow_catcher = True
+    if red:
+        mat, bsdf = new_material("Red table")
+        bsdf.inputs["Base Color"].default_value = (*POMODORO_TABLE, 1)
+        set_input(bsdf, "Roughness", 0.9)
+        set_input(bsdf, ["Specular IOR Level", "Specular"], 0.0)
+        floor.data.materials.append(mat)
     return floor
 
 
@@ -275,6 +283,30 @@ def build_penne(name="Penne", proxy=False):
     return obj
 
 
+def many_penne(count):
+    """`count` penne that share one finished mesh, so hundreds render as fast and as small as a few."""
+    if not count:
+        return []
+    first = build_penne("Penne 1")
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    mesh = bpy.data.meshes.new_from_object(first.evaluated_get(depsgraph), depsgraph=depsgraph)
+    first.modifiers.clear()
+    first.data = mesh
+    return [first] + [link(bpy.data.objects.new(f"Penne {i}", mesh)) for i in range(2, count + 1)]
+
+
+def many_colliders(count):
+    """The low-poly stand-ins for physics, one per penne."""
+    if not count:
+        return []
+    first = build_penne("Penne collider 1", proxy=True)
+    others = [link(bpy.data.objects.new(f"Penne collider {i}", first.data)) for i in range(2, count + 1)]
+    for body in others:
+        body.hide_render = True
+    return [first, *others]
+
+
 def resting_height():
     return (PENNE["outer_radius"] + PENNE["ridge_depth"]) * MM
 
@@ -335,17 +367,135 @@ def build_plate(proxy=False):
     rim.segments = 3
     rim.limit_method = "ANGLE"
 
+    plate.data.materials.append(red_glaze())
+    return plate
+
+
+def red_glaze():
     mat, bsdf = new_material("Red glaze")
     bsdf.inputs["Base Color"].default_value = (*POMODORO_GLAZE, 1)
     set_input(bsdf, "Roughness", 0.16)
     set_input(bsdf, ["Coat Weight", "Clearcoat"], 0.6)
     set_input(bsdf, ["Coat Roughness", "Clearcoat Roughness"], 0.06)
-    plate.data.materials.append(mat)
-    return plate
+    return mat
 
 
 def plate_surface_height():
     return 0.38 * CM
+
+
+def on_plate(pose):
+    x, y, z = pose.translation
+    return math.hypot(x, y) < 0.72 and 0.06 < z < 0.6
+
+
+# ---------------------------------------------------------------------------
+# The pasta bowl (when the plate is full)
+# ---------------------------------------------------------------------------
+# The inside of the bowl from the middle to the rim, as (distance from the middle, height) in cm: 30 cm across.
+BOWL_CURVE = [(0, 1.1), (5, 1.15), (8.5, 1.7), (11.5, 3.3), (13.6, 5.6), (14.8, 7.6)]
+BOWL_WALL = 0.5      # cm
+BOWL_FOOT = 6.0      # cm, radius of the ring it stands on
+BOWL_RADIUS, BOWL_HEIGHT = BOWL_CURVE[-1]
+
+
+def bowl_inside(steps=12):
+    """BOWL_CURVE as a smooth line (Catmull-Rom) with `steps` points per stretch."""
+    pts = [Vector(p) for p in (BOWL_CURVE[0], *BOWL_CURVE, BOWL_CURVE[-1])]
+    line = []
+    for a, b, c, d in zip(pts, pts[1:], pts[2:], pts[3:]):
+        for k in range(steps):
+            t = k / steps
+            p = 0.5 * (2 * b + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t ** 2 + (3 * b - a - 3 * c + d) * t ** 3)
+            line.append((max(p.x, 0.0), p.y))
+    return line + [BOWL_CURVE[-1]]
+
+
+def bowl_surface_height(distance):
+    """Height of the inside surface (scene units) at a distance from the middle (scene units)."""
+    r = distance / CM
+    line = bowl_inside()
+    for (r0, z0), (r1, z1) in zip(line, line[1:]):
+        if r <= r1:
+            return (z0 + (z1 - z0) * (r - r0) / max(r1 - r0, 1e-9)) * CM
+    return line[-1][1] * CM
+
+
+def in_bowl(pose):
+    """Both ends of the penne are inside the rim, and neither has gone through the wall."""
+    middle, axis = pose.translation, pose.to_3x3().col[2].normalized()
+    for end in (middle + axis * PENNE["line_length"] / 2 * MM, middle - axis * PENNE["line_length"] / 2 * MM):
+        r = math.hypot(end.x, end.y)
+        if r > BOWL_RADIUS * CM or end.z < bowl_surface_height(r):
+            return False
+    return True
+
+
+def spin(name, outline, around):
+    """A closed shape made by turning `outline`, a list of (distance, height) in cm, around the middle."""
+    bm = bmesh.new()
+    rings = []
+    for r, z in outline:
+        if r < 1e-6:
+            rings.append([bm.verts.new((0, 0, z * CM))])
+        else:
+            rings.append([bm.verts.new((r * CM * math.cos(a), r * CM * math.sin(a), z * CM))
+                          for a in (2 * math.pi * i / around for i in range(around))])
+    for low, high in zip(rings, rings[1:]):
+        for i in range(around):
+            n = (i + 1) % around
+            corners = (low[i % len(low)], low[n % len(low)], high[n % len(high)], high[i % len(high)])
+            corners = list(dict.fromkeys(corners))      # triangles where a ring is just the middle point
+            if len(corners) > 2:
+                bm.faces.new(corners)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    for poly in mesh.polygons:
+        poly.use_smooth = True
+    return link(bpy.data.objects.new(name, mesh))
+
+
+def build_bowl(proxy=False):
+    """A wide glazed pasta bowl, red like the plate. proxy=True: low-poly version for physics."""
+    if proxy:       # solid underneath and around, so nothing can be pushed through
+        r, z = BOWL_RADIUS, BOWL_HEIGHT
+        collider = spin("Bowl collider", bowl_inside(3) + [(r + 1.5, z - 0.2), (r + 1.5, -0.6), (0, -0.6)], 48)
+        collider.hide_render = True
+        return collider
+
+    inside = [Vector(p) for p in bowl_inside()]
+    outside = []
+    for i, p in enumerate(inside):
+        along = (inside[min(i + 1, len(inside) - 1)] - inside[max(i - 1, 0)]).normalized()
+        outside.append(p + Vector((along.y, -along.x)) * BOWL_WALL)
+    # A half circle joins the inside to the outside at the rim.
+    centre, up = (inside[-1] + outside[-1]) / 2, (inside[-1] - inside[-2]).normalized()
+    rim = [centre + (inside[-1] - centre) * math.cos(a) + up * (BOWL_WALL / 2) * math.sin(a)
+           for a in (math.pi * k / 6 for k in range(1, 6))]
+    f = BOWL_FOOT
+    foot = [Vector(p) for p in ((f, 0.5), (f - 0.1, 0.05), (f - 0.7, 0.02), (f - 0.9, 0.4), (0, 0.45))]
+    outline = inside + rim + [p for p in reversed(outside) if p.x > f] + foot
+    bowl = spin("Bowl", [tuple(p) for p in outline], 200)
+    bowl.data.materials.append(red_glaze())
+    return bowl
+
+
+# How each container is filmed: what the camera looks at (cm above the table), from how high and how far,
+# and how far down it sits in the frame. The bowl's back rim lands at the same height as the plate's,
+# so captions and name tags fit above both.
+FRAMING = {
+    "plate": {"height": 0.6, "elevation": 34, "distance": 5.7, "shift": 0.17, "lights": 1.6},
+    "bowl": {"height": 3.4, "elevation": 44, "distance": 9.9, "shift": 0.215, "lights": 2.8},
+}
+
+
+def frame_container(container):
+    """Camera position, the point it looks at, and its shift."""
+    f = FRAMING[container]
+    target, elevation = Vector((0, 0, f["height"] * CM)), math.radians(f["elevation"])
+    return target + Vector((0, -math.cos(elevation), math.sin(elevation))) * f["distance"], target, f["shift"]
 
 
 # ---------------------------------------------------------------------------
@@ -383,13 +533,14 @@ def scene_profile(out_dir, samples, scale, blend):
 # Day 1 reel: one penne drops onto the plate
 # ---------------------------------------------------------------------------
 def simulate(bodies, plate, floor, frames, asleep=(), release=None, damping=(0.15, 0.45),
-             rest=(0.0015, 0.01)):
+             rest=(0.0015, 0.01), landed_below=0.3, tray=None):
     """Run Bullet physics on the low-poly stand-ins.
 
     Returns (poses, settled): poses[k][f] is body k's pose at frame f + 1, and `settled` is the
     frame where everything has come to rest. Indices in `asleep` start resting until something hits them.
     `release` maps a body index to the frame it is let go; until then it is held where it is.
-    `rest` is the (movement, rotation) per frame below which a penne counts as still.
+    `rest` is the (movement, rotation) per frame below which a penne counts as still, once all of them are
+    lower than `landed_below`. `plate` is whatever they land in; `tray` is an animated plate they slide off.
     """
     release = release or {}
     scene = bpy.context.scene
@@ -433,18 +584,34 @@ def simulate(bodies, plate, floor, frames, asleep=(), release=None, damping=(0.1
             body.keyframe_insert("rigid_body.kinematic", frame=release[k])
     add_body(plate, "PASSIVE", "MESH", 0.5, 0.3, source="FINAL")
     add_body(floor, "PASSIVE", "BOX", 0.6, 0.2)
+    if tray:
+        add_body(tray, "PASSIVE", "MESH", 0.5, 0.3, source="FINAL").kinematic = True
+
+    def still(i):
+        return all((t[i - 1].translation - t[i].translation).length < rest[0]
+                   and t[i - 1].to_quaternion().rotation_difference(t[i].to_quaternion()).angle < rest[1]
+                   for t in poses)
 
     log(f"simulating {len(bodies)} penne")
     poses = [[] for _ in bodies]
+    settled, landed, calm = frames, False, 0
     for f in range(1, frames + 1):
         scene.frame_set(f)
         for k, body in enumerate(bodies):
             poses[k].append(body.matrix_world.copy())
         if f % 50 == 0:
             log(f"  frame {f}/{frames}, lowest penne z={min(b.matrix_world.translation.z for b in bodies):.3f}")
+        # Once everything is barely creeping for 8 frames in a row, freeze it there: the hold reads cleaner.
+        landed = landed or all(t[-1].translation.z < landed_below for t in poses)
+        calm = calm + 1 if landed and f > 1 and still(f - 1) else 0
+        if calm == 8 and f < frames:
+            settled = f - 7
+            for t in poses:
+                t[settled:] = [t[settled - 1].copy() for _ in range(frames - settled)]
+            break
 
     bpy.ops.rigidbody.world_remove()
-    for o in (*bodies, plate, floor):
+    for o in (*bodies, plate, floor, *([tray] if tray else [])):
         bpy.context.view_layer.objects.active = o
         for other in bpy.context.view_layer.objects:
             other.select_set(other == o)
@@ -452,26 +619,11 @@ def simulate(bodies, plate, floor, frames, asleep=(), release=None, damping=(0.1
             bpy.ops.rigidbody.object_remove()
         except Exception:
             pass
-
-    # Once everything is barely creeping for 8 frames in a row, freeze it there: the hold reads cleaner.
-    def still(i):
-        return all((t[i - 1].translation - t[i].translation).length < rest[0]
-                   and t[i - 1].to_quaternion().rotation_difference(t[i].to_quaternion()).angle < rest[1]
-                   for t in poses)
-
-    settled = frames
-    landed = next((i for i in range(frames) if all(t[i].translation.z < 0.3 for t in poses)), 0)
-    for i in range(max(landed, 1), frames - 8):
-        if all(still(i + n) for n in range(8)):
-            settled = i + 1
-            for t in poses:
-                t[i + 1:] = [t[i].copy() for _ in t[i + 1:]]
-            break
     return poses, settled
 
 
-def find_impacts(tracks, first_frame):
-    """Frames (counted from first_frame, starting at 1) where a falling penne suddenly stops."""
+def find_impacts(tracks, first_frame, most=12):
+    """Up to `most` frames (counted from first_frame, starting at 1) where a falling penne suddenly stops."""
     impacts = []
     for track in tracks:
         z = [p.translation.z for p in track]
@@ -486,23 +638,42 @@ def find_impacts(tracks, first_frame):
             merged[-1] = (merged[-1][0], max(merged[-1][1], strength))
         else:
             merged.append((frame, strength))
-    return [{"frame": f - first_frame + 1, "strength": round(s, 2)} for f, s in merged if f >= first_frame][:12]
+    return [{"frame": f - first_frame + 1, "strength": round(s, 2)} for f, s in merged if f >= first_frame][:most]
 
 
-def bake_keyframes(obj, poses):
-    """Copy the simulated motion onto the detailed penne as plain keyframes."""
+def bake_keyframes(obj, poses, hidden_until=0):
+    """Copy the simulated motion onto the detailed penne as plain keyframes, only where it moves.
+
+    `hidden_until`: a penne still waiting above the frame isn't rendered, so the glaze doesn't mirror it."""
     bpy.context.preferences.edit.keyframe_new_interpolation_type = "LINEAR"
     obj.rotation_mode = "QUATERNION"
-    previous = None
-    for f, pose in enumerate(poses, start=1):
-        loc, rot, _ = pose.decompose()
-        if previous is not None and previous.dot(rot) < 0:
-            rot.negate()                         # keep the rotation from flipping between frames
-        previous = rot
-        obj.location = loc
-        obj.rotation_quaternion = rot
+    previous = keyed = None
+    keyed_at = 0
+
+    def key(f, loc, rot):
+        nonlocal keyed, keyed_at
+        obj.location, obj.rotation_quaternion = loc, rot
         obj.keyframe_insert("location", frame=f)
         obj.keyframe_insert("rotation_quaternion", frame=f)
+        keyed, keyed_at = (loc, rot), f
+
+    for f, pose in enumerate(poses, start=1):
+        loc, rot, _ = pose.decompose()
+        if previous is not None and previous[1].dot(rot) < 0:
+            rot.negate()                         # keep the rotation from flipping between frames
+        if keyed is None:
+            key(f, loc, rot)
+        elif (loc - keyed[0]).length > 0.0002 or rot.rotation_difference(keyed[1]).angle > 0.001:
+            if keyed_at < f - 1:
+                key(f - 1, *previous)            # it lay still until here
+            key(f, loc, rot)
+        previous = (loc, rot)
+    if keyed_at < len(poses):
+        key(len(poses), *previous)               # end exactly where it came to rest
+    if hidden_until > 1:
+        for f, hidden in ((1, True), (hidden_until, False)):
+            obj.hide_render = hidden
+            obj.keyframe_insert("hide_render", frame=f)
 
 
 def scene_reel(out_dir, samples, scale, blend, sim_frames=150):
@@ -564,7 +735,7 @@ def scene_reel(out_dir, samples, scale, blend, sim_frames=150):
 
 
 # ---------------------------------------------------------------------------
-# Later days: new penne land on the plate beside the ones already there
+# Later days: new penne land beside the ones already there
 # ---------------------------------------------------------------------------
 def random_pose(rng, z, radius):
     angle, r = rng.uniform(0, 2 * math.pi), radius * math.sqrt(rng.random())
@@ -576,38 +747,124 @@ def random_pose(rng, z, radius):
     )
 
 
-def load_poses(path):
+def load_day(path):
+    """(container, poses) as a day was left. A plain list of poses means the plate, as in the first days."""
     if not path or not Path(path).exists():
-        return []
-    return [Matrix(rows) for rows in json.loads(Path(path).read_text())]
+        return "plate", []
+    day = json.loads(Path(path).read_text())
+    container, poses = (day["container"], day["penne"]) if isinstance(day, dict) else ("plate", day)
+    return container, [Matrix(rows).to_4x4() for rows in poses]
 
 
-def save_poses(path, poses):
-    Path(path).write_text(json.dumps([[list(row) for row in m] for m in poses]))
+def save_day(path, container, poses):
+    if container == "plate":
+        data = json.dumps([[list(row) for row in m] for m in poses])
+    else:       # hundreds of penne: 0.001 mm is precise enough, and the last row of a pose is always 0 0 0 1
+        data = json.dumps({"container": container, "penne": [[[round(v, 5) for v in row] for row in m[:3]] for m in poses]},
+                          separators=(",", ":"))
+    Path(path).write_text(data)
+
+
+def ease(f, start, end):
+    """0 before `start`, 1 after `end`, smooth in between."""
+    t = min(max((f - start) / (end - start), 0.0), 1.0)
+    return t * t * (3 - 2 * t)
+
+
+# The day the plate is tipped into the bowl, in frames (30 per second, shown 1.5 times faster).
+TIP = {
+    "camera": (4, 42),      # pulls back from the plate's framing to the bowl's
+    "lift": (6, 36),        # the plate goes up and back, its penne riding along
+    "bowl": (12, 42),       # the bowl slides in from the right
+    "tilt": (40, 92),       # it tilts toward the camera, so every penne stays in view while they slide off
+    "leave": (98, 122),     # the empty plate leaves through the top of the frame
+    "pour": 118,            # the first new penne is let go
+}
+TIP_ANGLE = 70              # degrees
+TIP_LIP = (0.75, 1.4)       # where the plate's front edge hangs over the bowl: how far back, and how high
+
+
+def tipping_plate(f):
+    """Where the plate is at frame `f` of that day."""
+    lip = Vector((0, -PLATE_RADIUS * CM, 1.38 * CM))
+    angle = Matrix.Rotation(math.radians(TIP_ANGLE) * ease(f, *TIP["tilt"]), 4, "X")
+    over = Vector((0, *TIP_LIP)) - angle @ lip
+    away = Vector((0, 1.0, 4.0)) * ease(f, *TIP["leave"])
+    return Matrix.Translation(over * ease(f, *TIP["lift"]) + away) @ angle
+
+
+def key_matrix(obj, matrix, frame):
+    obj.rotation_mode = "QUATERNION"
+    loc, rot, _ = matrix.decompose()
+    if frame > 1 and obj.rotation_quaternion.dot(rot) < 0:
+        rot.negate()
+    obj.location, obj.rotation_quaternion = loc, rot
+    obj.keyframe_insert("location", frame=frame)
+    obj.keyframe_insert("rotation_quaternion", frame=frame)
+
+
+def queue_pour(rng, bodies, top, first):
+    """New penne: each waits out of the way, moves to just above the frame, and is let go there.
+
+    So they all fall from the same height, however many there are: one after another on a normal day, a pour on a
+    big one (120 frames for up to about 190, 220 frames for 350). No two ever touch before they are let go, which
+    would knock them sideways. Returns {position in `bodies`: frame let go}.
+    """
+    # Places to be let go, as (distance from the middle, angle in turns). At least a penne's length apart.
+    few = [(None, 2 * k / 5) for k in range(5)]                     # None: a random distance, for a natural spread
+    many = [(0.0, 0.0), *((0.48, k / 5) for k in range(5)), *((0.97, k / 10) for k in range(10))]
+    clear = 10                                                      # frames until a place is free again
+    gap = max(clear / len(many), min(6.0, 120 / max(len(bodies) - 1, 1)))
+    places = few if gap * len(few) >= clear else [many[7 * k % len(many)] for k in range(len(many))]
+    turn = rng.random()
+    release = {}
+    for j, body in enumerate(bodies):
+        distance, angle = places[j % len(places)]
+        distance = rng.uniform(0.26, 0.5) if distance is None else distance
+        angle = 2 * math.pi * (angle + turn)
+        spot = Vector((distance * math.cos(angle), distance * math.sin(angle), top))
+        body.animation_data_clear()
+        body.rotation_mode = "XYZ"
+        body.matrix_world = Matrix.Translation(spot) @ random_pose(rng, 0, 0).to_3x3().to_4x4()
+        release[j] = first + 4 + round(gap * j)
+        waiting, arrives = spot + Vector((0, 0, 3)), release[j] - 3
+        for f, place in ((1, waiting), (arrives - 1, waiting), (arrives, spot)):    # holds still, then moves in one frame
+            if f >= 1:
+                body.location = place
+                body.keyframe_insert("location", frame=f)
+    return release
 
 
 def scene_drop(out_dir, samples, scale, blend, existing, new, seed, poses_in, poses_out, sim_frames=240,
-               scene_only=False):
-    """`existing` penne already rest on the plate; `new` ones fall in, one after another.
+               scene_only=False, move=False):
+    """`existing` penne already rest where the day before left them; `new` ones fall in, one after another.
 
-    With new=0 nothing falls: it makes a single still frame of the plate as it was left.
+    move=True: the plate is first tipped into the bowl, and the new ones follow. Later days stay in the bowl.
+    With new=0 nothing falls: it makes a single still frame of the penne as they were left.
     """
-    rng = random.Random(seed)
+    before, known = load_day(poses_in)
+    known = known[:existing]
+    if move and before != "plate":
+        raise SystemExit("The penne are already in the bowl, so there's no plate to tip.")
+    container = "bowl" if move else before
+    if (move or container == "bowl") and len(known) < existing:
+        raise SystemExit(f"Need the resting poses of all {existing} penne; found {len(known)}.")
+    holds = in_bowl if container == "bowl" else on_plate
+
     width, height = round(1080 * scale), round(1920 * scale)
     scene = setup_render(width, height, samples)
     scene.render.fps = 30
     scene.render.use_motion_blur = True
     scene.render.motion_blur_shutter = 0.5
     setup_world()
-    floor = add_floor()
-    plate = build_plate()
+    floor = add_floor(red=container == "bowl")
+    plate = build_plate() if container == "plate" or move else None
+    bowl = build_bowl() if container == "bowl" else None
 
-    # Same framing as Day 1, so the plate never jumps between posts.
-    target = Vector((0, 0, 0.6 * CM))
-    elevation, distance = math.radians(34), 5.7
-    cam = add_camera(target + Vector((0, -math.cos(elevation), math.sin(elevation))) * distance,
-                     target, lens=50, shift_y=0.17)
-    studio_lights(target, scale=1.6)
+    # The same framing every day (Day 1's for the plate), so the container never jumps between posts.
+    position, target, shift = frame_container(container)
+    cam = add_camera(position, target, lens=50, shift_y=shift)
+    studio_lights(target, scale=FRAMING[container]["lights"])
 
     top = 2.0
     while world_to_camera_view(scene, cam, Vector((0, 0, top))).y < 1.08 and top < 12:
@@ -615,20 +872,23 @@ def scene_drop(out_dir, samples, scale, blend, existing, new, seed, poses_in, po
     log(f"scene built; penne enter above z={top:.2f}")
 
     total = existing + new
-    penne = [build_penne(f"Penne {i + 1}") for i in range(total)]
-    bodies = [build_penne(f"Penne collider {i + 1}", proxy=True) for i in range(total)]
-    collider = build_plate(proxy=True)
+    penne, bodies = many_penne(total), many_colliders(total)
+    collider = build_bowl(proxy=True) if container == "bowl" else build_plate(proxy=True)
+    tray = build_plate(proxy=True) if move else None
+    if move:
+        bpy.context.preferences.edit.keyframe_new_interpolation_type = "LINEAR"
+        for f in range(1, TIP["leave"][1] + 1):
+            for obj in (plate, tray):
+                key_matrix(obj, tipping_plate(f), f)
+            bowl.location.x = 4.6 * (1 - ease(f, *TIP["bowl"]))
+            bowl.keyframe_insert("location", frame=f)
 
-    def on_plate(pose):
-        x, y, z = pose.translation
-        return math.hypot(x, y) < 0.72 and 0.06 < z < 0.6
-
-    known = load_poses(poses_in)[:existing]
-    if new == 0:
+    release, queued = {}, container == "bowl" or new > 7     # 8 or more at once wouldn't stay on the plate the old way
+    if not new and not move:
         if len(known) < existing:
             raise SystemExit(f"Need the resting poses of all {existing} penne; found {len(known)}.")
         tracks, settled, sim_frames = [[pose] for pose in known], 1, 1
-    for attempt in range(40 if new else 0):
+    for attempt in range(40 if new or move else 0):
         rng = random.Random(seed * 1000 + attempt)
         rest = list(known)
         if len(rest) < existing:            # penne we have no resting pose for: drop them gently first
@@ -642,36 +902,72 @@ def scene_drop(out_dir, samples, scale, blend, existing, new, seed, poses_in, po
 
         for body, pose in zip(bodies[:existing], rest):
             body.matrix_world = pose
-        # New penne wait above the frame and are let go one after another.
-        release = {}
-        for j, body in enumerate(bodies[existing:]):
-            body.animation_data_clear()
-            body.matrix_world = random_pose(rng, top + 0.6 * j, 0.25)
-            release[existing + j] = 2 + 6 * j
-        tracks, settled = simulate(bodies, collider, floor, sim_frames, asleep=range(existing),
-                                   release=release, damping=(0.3, 0.7), rest=(0.0025, 0.04))
-        if all(on_plate(track[-1]) for track in tracks):
-            log(f"attempt {attempt + 1}: all {total} penne on the plate")
+        release, landed_below, damping = {}, 0.3, (0.3, 0.7)
+        if not queued:
+            # New penne wait stacked above the frame and are let go one after another.
+            for j, body in enumerate(bodies[existing:]):
+                body.animation_data_clear()
+                body.matrix_world = random_pose(rng, top + 0.6 * j, 0.25)
+                release[existing + j] = 2 + 6 * j
+        else:
+            poured = queue_pour(rng, bodies[existing:], top, TIP["pour"] if move else 1)
+            release = {existing + j: f for j, f in poured.items()}
+            sim_frames = max([TIP["leave"][1] if move else 0, *release.values()]) + (100 if container == "bowl" else 150)
+        if container == "bowl":
+            landed_below, damping = BOWL_HEIGHT * CM + 0.4, (0.3, 0.95)     # they'd roll back and forth in it for long
+        if move:                            # the penne ride on the plate until it starts to tilt
+            bpy.context.preferences.edit.keyframe_new_interpolation_type = "LINEAR"
+            let_go = TIP["tilt"][0] - rng.randrange(3)
+            for i, (body, pose) in enumerate(zip(bodies, rest)):
+                body.animation_data_clear()
+                for f in range(1, let_go + 1):
+                    key_matrix(body, tipping_plate(f) @ pose, f)
+                release[i] = let_go
+        tracks, settled = simulate(bodies, collider, floor, sim_frames, asleep=() if move else range(existing),
+                                   release=release, damping=damping, rest=(0.0025, 0.04),
+                                   landed_below=landed_below, tray=tray)
+        lost = sum(not holds(track[-1]) for track in tracks)
+        if container == "bowl" and settled == sim_frames and not lost:      # each extra second costs 10 minutes of rendering
+            log(f"attempt {attempt + 1}: still rolling after {sim_frames} frames, trying again")
+            continue
+        if not lost:
+            log(f"attempt {attempt + 1}: all {total} penne {'in the bowl' if container == 'bowl' else 'on the plate'}")
             break
-        log(f"attempt {attempt + 1}: {sum(not on_plate(t[-1]) for t in tracks)} left the plate, trying again")
+        log(f"attempt {attempt + 1}: {lost} left the {container}, trying again")
     else:
-        if new:
-            raise SystemExit("Could not get every penne to stay on the plate; try another --seed.")
+        if new or move:
+            raise SystemExit(f"Could not get every penne to stay {'in the bowl' if container == 'bowl' else 'on the plate'}; "
+                             "try another --seed" + ("." if container == "bowl" else ", or --move to tip them into the bowl."))
 
+    if not len(tracks) == len(penne) == total:
+        raise SystemExit(f"{len(penne)} penne in the scene instead of {total}.")
     final_poses = [track[-1] for track in tracks]
     if poses_out:
-        save_poses(poses_out, final_poses)
-    for helper in (*bodies, collider):
+        save_day(poses_out, container, final_poses)
+    for helper in (*bodies, collider, *([tray] if tray else [])):
         bpy.data.objects.remove(helper, do_unlink=True)
-    for obj, track in zip(penne, tracks):
-        bake_keyframes(obj, track)
+    for i, (obj, track) in enumerate(zip(penne, tracks)):
+        bake_keyframes(obj, track, hidden_until=release[i] - 3 if queued and i >= existing else 0)
 
-    visible = lambda pose: world_to_camera_view(scene, cam, pose.translation).y < 1.02
-    first_visible = next((f for f in range(1, sim_frames + 1)
-                          if any(visible(t[f - 1]) for t in tracks[existing:])), 1)
+    if move:
+        far = frame_container("bowl")
+        near = frame_container("plate")
+        bpy.context.preferences.edit.keyframe_new_interpolation_type = "LINEAR"
+        for f in range(1, TIP["camera"][1] + 1):
+            t = ease(f, *TIP["camera"])
+            cam.location = near[0].lerp(far[0], t)
+            look_at(cam, near[1].lerp(far[1], t))
+            cam.data.shift_y = near[2] + (far[2] - near[2]) * t
+            for owner, path in ((cam, "location"), (cam, "rotation_euler"), (cam.data, "shift_y")):
+                owner.keyframe_insert(path, frame=f)
+        first_visible = 1
+    else:
+        visible = lambda pose: world_to_camera_view(scene, cam, pose.translation).y < 1.02
+        first_visible = next((f for f in range(1, sim_frames + 1)
+                              if any(visible(t[f - 1]) for t in tracks[existing:])), 1)
     scene.frame_start = max(1, first_visible - 2)
     scene.frame_end = min(sim_frames, settled + 4)
-    impacts = find_impacts(tracks[existing:], scene.frame_start)
+    impacts = find_impacts(tracks if move else tracks[existing:], scene.frame_start, 40 if container == "bowl" else 12)
     frames_dir = Path(out_dir) / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
     (frames_dir / "impacts.json").write_text(json.dumps(impacts))
@@ -682,6 +978,8 @@ def scene_drop(out_dir, samples, scale, blend, existing, new, seed, poses_in, po
 
     info = {"frame_start": scene.frame_start, "frame_end": scene.frame_end, "settled": settled,
             "fps": scene.render.fps, "existing": existing, "new": new, "impacts": impacts}
+    if container != "plate":
+        info.update(container=container, move=move)
     (Path(out_dir) / "reel.json").write_text(json.dumps(info))
     if scene_only:                          # tools/render_frames.py renders the saved scene, e.g. on several machines
         log(f"scene ready {json.dumps(info)}")
@@ -704,6 +1002,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=1, help="drop: changes where they land")
     parser.add_argument("--poses-in", default="", help="drop: JSON of resting poses from the previous day")
     parser.add_argument("--poses-out", default="", help="drop: where to save the final resting poses")
+    parser.add_argument("--move", action="store_true", help="drop: tip the full plate into the bowl first")
     parser.add_argument("--scene-only", action="store_true", help="drop: save the scene and stop before rendering")
     args = parser.parse_args(argv)
 
@@ -715,4 +1014,4 @@ if __name__ == "__main__":
         scene_reel(args.out_dir, args.samples, args.scale, args.blend)
     else:
         scene_drop(args.out_dir, args.samples, args.scale, args.blend, args.existing, args.new,
-                   args.seed, args.poses_in, args.poses_out, scene_only=args.scene_only)
+                   args.seed, args.poses_in, args.poses_out, scene_only=args.scene_only, move=args.move)

@@ -10,10 +10,12 @@ Examples:
   python3 tools/make_day_video.py --day 5 --from 12 --to 14 --names "mia,carl"   # names on the new penne
   python3 tools/make_day_video.py --day 3 --from 6 --to 253 --footage brand/3d/day-003-frames --speed 1.5
   python3 tools/make_day_video.py --day 6 --from 13 --to 13        # nobody new: a short "Still 13 penne" Reel
+  python3 tools/make_day_video.py --day 9 --from 28 --to 33 --move # tips the full plate into the bowl, then 5 new
 
 --footage takes a video clip (filmed or rendered) or a folder of PNG frames from Blender.
-Without it, the new penne are rendered in 3D, landing beside the ones already on the plate
-(Day 1 is already rendered).
+Without it, the new penne are rendered in 3D, landing beside the ones already there
+(Day 1 is already rendered). --move is only for the one day the plate is tipped into the bowl;
+the days after that carry on in the bowl by themselves.
 
 Writes posts/day-NNN.mp4 and posts/day-NNN-cover.png.
 Needs Node.js, ffmpeg and Google Chrome.
@@ -134,7 +136,7 @@ def footage_from_video(clip: Path, tag: str, speed: float) -> dict:
 
 
 def name_tags(day: int, previous: int, followers: int, names: list[str], tracks_file: Path | None) -> list[dict]:
-    """Match names to the new penne, in the order they fall, and look up where each one is on screen."""
+    """Match names to the last new penne, in the order they fall, and look up where each one is on screen."""
     if len(names) > followers - previous:
         raise SystemExit(f"{len(names)} names for {followers - previous} new penne.")
     if sum(1 for n in names if n) > MAX_NAMES:
@@ -147,7 +149,8 @@ def name_tags(day: int, previous: int, followers: int, names: list[str], tracks_
         subprocess.run([BLENDER, "-b", str(scene), "-P", str(ROOT / "tools" / "blender_tracks.py"), "--",
                         str(tracks_file)], check=True, stdout=subprocess.DEVNULL)
     tracks = json.loads(tracks_file.read_text())
-    owners = {previous + i: name for i, name in enumerate(names, start=1) if name}
+    # The last ones to fall end up on top of the pile, where their tags point at a penne you can see.
+    owners = {followers - len(names) + i: name for i, name in enumerate(names, start=1) if name}
 
     # Remember whose penne is whose, so a name can be found again on a later day.
     POSTS.mkdir(exist_ok=True)
@@ -178,6 +181,7 @@ def main() -> None:
                         help="with --names and --footage: where each penne is on screen (from blender_tracks.py)")
     parser.add_argument("--ask", default=None,
                         help=f"line under the sign-off (from day {ASK_FROM_DAY}: how to get a name on a penne)")
+    parser.add_argument("--move", action="store_true", help="tip the full plate into the bowl first (one day only)")
     parser.add_argument("--no-sfx", action="store_true", help="render without sound effects")
     args = parser.parse_args()
 
@@ -203,10 +207,13 @@ def main() -> None:
     elif args.day != 1:
         new = args.followers - args.previous
         if new < 0:
-            raise SystemExit("Fewer followers than before: penne can't be taken off the plate.")
-        print(f"Rendering {new} new penne in 3D (this can take a while; safe to stop and rerun)..." if new
-              else "No new followers: rendering the plate as it was left.")
-        frames = drop(args.day, args.previous, new, args.day, preview=False)
+            raise SystemExit("Fewer followers than before: penne can't be taken away.")
+        if args.move:
+            print(f"Tipping {args.previous} penne into the bowl, then {new} new ones (about an hour; safe to stop and rerun)...")
+        else:
+            print(f"Rendering {new} new penne in 3D (this can take a while; safe to stop and rerun)..." if new
+                  else "No new followers: rendering the penne as they were left.")
+        frames = drop(args.day, args.previous, new, args.day, preview=False, move=args.move)
         props.update(footage_from_frames(frames, tag, args.speed or 1.5))
 
     if args.land_at:

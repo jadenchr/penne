@@ -15,7 +15,7 @@ It starts in test mode: nothing is posted until you run approve. Safe to run twi
 days are already up, and the hosting refuses the same day twice or two posts within 8 hours.
 
 The GitHub backup (.github/workflows/backup.yml) uses the plan, make and finish commands. What's been posted, where
-the penne lie and which names are next is kept in the private hosting storage, so both always continue from the same plate.
+the penne lie and which names are next is kept in the private hosting storage, so both always continue from the same penne.
 """
 
 from __future__ import annotations
@@ -46,7 +46,8 @@ POSTS, SCENES, PROPS = ROOT / "posts", ROOT / "brand" / "3d", ROOT / "reels" / "
 MAKE = os.environ.get("PENNE_MAKE", str(ROOT / "tools" / "make_day_video.py"))
 BACKUP_REPO, BACKUP_FILE = "jadenchr/penne", "backup.yml"
 
-MAX_PENNE = 30            # tested: above about 30 they keep sliding off. More needs a bigger container in blender_penne.py
+PLATE_HOLDS = 30          # tested: above about 30 they keep sliding off. The first day with more, the plate is tipped into the bowl
+MAX_PENNE = 400           # tested: how many stay in the bowl. More needs a bigger container in blender_penne.py
 MAX_NAMES = 8             # how many name tags stay readable in one video
 NAMES_FROM_DAY = 5        # the first Reel that asked for names
 HOURS_BETWEEN = 8         # the hosting enforces this too
@@ -77,7 +78,7 @@ def password() -> str:
 
 
 def call(method: str, path: str, body: bytes | dict | None = None) -> dict:
-    data = json.dumps(body).encode() if isinstance(body, dict) else body
+    data = json.dumps(body, separators=(",", ":")).encode() if isinstance(body, dict) else body
     request = urllib.request.Request(site() + path, data=data, method=method, headers={
         "authorization": f"Bearer {password()}", "user-agent": "penne-autopilot",
         "content-type": "application/json" if isinstance(body, dict) else "application/octet-stream"})
@@ -129,6 +130,15 @@ def read_json(path: Path):
     return json.loads(path.read_text()) if path.exists() else None
 
 
+def container_of(poses) -> str:
+    """Resting positions are a plain list for the plate, and {"container": "bowl", "penne": [...]} after that."""
+    return poses["container"] if isinstance(poses, dict) else "plate"
+
+
+def penne_in(poses) -> list:
+    return poses["penne"] if isinstance(poses, dict) else poses
+
+
 @contextlib.contextmanager
 def only_one():
     """Stops two runs on this computer from working on the same Reel."""
@@ -158,10 +168,10 @@ def catch_up(state: dict, posts: list[dict]) -> bool:
     else:                                           # posted by hand
         props, poses = read_json(PROPS / f"{tag(day)}.json"), read_json(SCENES / f"{tag(day)}-poses.json")
         if not props or not poses:
-            raise Problem(f"Day {day} is on Instagram, but its files aren't here, so I don't know how its plate looks.")
+            raise Problem(f"Day {day} is on Instagram, but its files aren't here, so I don't know where its penne lie.")
         followers, still, ledger = props["followers"], props["followers"] == props["previousFollowers"], {}
-    if len(poses) != followers:
-        raise Problem(f"Day {day} showed {followers} penne, but I have positions for {len(poses)}.")
+    if len(penne_in(poses)) != followers:
+        raise Problem(f"Day {day} showed {followers} penne, but I have positions for {len(penne_in(poses))}.")
     state.update(last={"day": day, "followers": followers, "still": still, "at": newest["at"], "link": newest["permalink"]},
                  poses=poses, sending=None, waiting=None)
     state["ledger"] = {**state.get("ledger", {}), **ledger}
@@ -181,16 +191,22 @@ def decide(state: dict, me: dict, posts: list[dict], by: str) -> dict | str:
         return "The autopilot is in test mode, so the backup stays out of it."
     if by == "GitHub" and since < BACKUP_AFTER_HOURS:
         return f"The last post went up {since:.0f} hours ago, so the Mac is on schedule."
+    container = container_of(state["poses"])
     if count < last["followers"]:
-        return (f"You have {count} followers, but the plate already shows {last['followers']} penne, and a Reel with the "
+        return (f"You have {count} followers, but the {container} already shows {last['followers']} penne, and a Reel with the "
                 f"wrong count wouldn't be true. The next one comes when you're back at {last['followers']} or more.")
     new = count - last["followers"]
     if not new and last["still"]:
         return f"Still {count} followers, and the last Reel already said so. The next one comes with your next follower."
     if count > MAX_PENNE:
-        raise Problem(f"You have {count} followers, and the plate holds about {MAX_PENNE} penne. It's time for a bigger container.")
+        raise Problem(f"You have {count} followers, and the bowl holds about {MAX_PENNE} penne. It's time for a bigger container.")
     names = [n["name"] for n in state.get("names", [])][:min(new, MAX_NAMES)]
-    return {"day": last["day"] + 1, "before": last["followers"], "total": count, "names": names, "posts": me["posts"]}
+    plan = {"day": last["day"] + 1, "before": last["followers"], "total": count, "names": names, "posts": me["posts"]}
+    if container == "bowl":
+        plan["container"] = "bowl"
+    elif count > PLATE_HOLDS:
+        plan.update(container="bowl", move=True)       # today the plate is tipped into the bowl first
+    return plan
 
 
 def look(by: str) -> tuple[dict, dict, list[dict], dict | str]:
@@ -204,13 +220,14 @@ def look(by: str) -> tuple[dict, dict, list[dict], dict | str]:
 def describe(plan: dict) -> str:
     new = plan["total"] - plan["before"]
     named = f", named {captions.join(plan['names'])}" if plan["names"] else ""
-    return f"Day {plan['day']}: {plan['before']} → {plan['total']} followers, {new or 'no'} new penne{named}"
+    moving = ", and the plate gets tipped into the bowl" if plan.get("move") else ""
+    return f"Day {plan['day']}: {plan['before']} → {plan['total']} followers, {new or 'no'} new penne{named}{moving}"
 
 
 # ------------------------------------------------------------------ making it
 
 def put_poses(state: dict, folder: Path = SCENES) -> None:
-    """Where the penne lay in the last posted Reel, so the new ones land on the same plate."""
+    """Where the penne lay in the last posted Reel, so the new ones land among them."""
     folder.mkdir(parents=True, exist_ok=True)
     file = folder / f"{tag(state['last']['day'])}-poses.json"
     if read_json(file) != state["poses"]:
@@ -222,6 +239,8 @@ def make(plan: dict, extra: list[str] = ()) -> None:
                "--posts", plan["posts"], *extra]
     if plan["names"]:
         command += ["--names", ",".join(plan["names"])]
+    if plan.get("move"):
+        command.append("--move")
     if sys.platform == "darwin":
         command = ["caffeinate", "-i", *command]    # keep the Mac awake while it renders
     if subprocess.run([str(c) for c in command], cwd=ROOT).returncode:
@@ -235,18 +254,21 @@ def make(plan: dict, extra: list[str] = ()) -> None:
     if not fits:
         if written:
             file.with_name(f"{tag(plan['day'])}-caption-old.txt").write_text(written)
-        file.write_text(captions.write(plan["day"], plan["before"], plan["total"], plan["names"]))
+        file.write_text(captions.write(plan["day"], plan["before"], plan["total"], plan["names"],
+                                       plan.get("container", "plate"), plan.get("move", False)))
 
 
 # ------------------------------------------------------------------ posting it
 
-def finish(plan: dict, poses: list, by: str) -> str:
+def finish(plan: dict, poses: list | dict, by: str) -> str:
     """Upload and post a finished Reel, then remember it. Returns its link."""
     from PIL import Image
     day, name = plan["day"], tag(plan["day"])
     video, cover, caption = POSTS / f"{name}.mp4", POSTS / f"{name}-cover.png", (POSTS / f"{name}-caption.txt").read_text().strip()
-    if len(poses) != plan["total"]:
-        raise Problem(f"The plate has {len(poses)} penne, but the count is {plan['total']}. Nothing was posted.")
+    if len(penne_in(poses)) != plan["total"]:
+        raise Problem(f"The {container_of(poses)} has {len(penne_in(poses))} penne, but the count is {plan['total']}. Nothing was posted.")
+    if container_of(poses) != plan.get("container", "plate"):
+        raise Problem(f"The penne are in the {container_of(poses)}, but the plan was the {plan.get('container', 'plate')}. Nothing was posted.")
     if len(caption) > 2200:
         raise Problem("The caption is longer than Instagram allows. Nothing was posted.")
     jpg = POSTS / f"{name}-cover.jpg"
@@ -258,7 +280,8 @@ def finish(plan: dict, poses: list, by: str) -> str:
     if state["last"]["day"] >= day:
         raise Problem(f"Day {day} is already on Instagram, so it wasn't posted again.")
     # Everything needed to finish the bookkeeping, noted before posting in case this stops half way.
-    ledger = {str(plan["before"] + i): n for i, n in enumerate(plan["names"], start=1)}
+    # Names go on the last penne to fall, the same way make_day_video.py puts the tags on.
+    ledger = {str(plan["total"] - len(plan["names"]) + i): n for i, n in enumerate(plan["names"], start=1)}
     state["sending"] = {"day": day, "followers": plan["total"], "still": plan["total"] == plan["before"],
                         "poses": poses, "ledger": ledger, "by": by, "at": stamp()}
     save_state(state)
